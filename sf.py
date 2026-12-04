@@ -256,7 +256,7 @@ def remaining():
     return int(e - time.time()) if e else -1
 
 
-_REFRESH_GUARD = {"ts": 0.0}
+_REFRESH_GUARD = {}          # mdn -> ts terakhir refresh
 REFRESH_COOLDOWN = 12
 
 
@@ -309,9 +309,10 @@ def ensure():
     if r != -1 and r >= 120:
         return True
     now = time.time()
-    if now - _REFRESH_GUARD["ts"] < REFRESH_COOLDOWN:
+    key = (sess() or {}).get("mdn") or "-"
+    if now - _REFRESH_GUARD.get(key, 0.0) < REFRESH_COOLDOWN:
         return r != -1 and r > 0
-    _REFRESH_GUARD["ts"] = now
+    _REFRESH_GUARD[key] = now
     try:
         refresh(quiet=False)
     except Exception as e:
@@ -669,7 +670,8 @@ def show_packages():
         if sel in ("x", "q", ""):
             return
         if sel == "n":
-            page += 1
+            pages = max(1, (len(rows) + 11) // 12)
+            page = min(page + 1, pages - 1)
             continue
         if sel == "p":
             page = max(0, page - 1)
@@ -871,9 +873,21 @@ def poin_claim(jwt, n, rw):
         return
     if (j.get("code") or 500) != 200:
         d = j.get("data") or {}
-        errs = (d.get("errors") or [{}])[0]
-        print(Dm("  gagal: %s - %s" % (errs.get("code", j.get("code")),
-                                      (errs.get("displayMessage") or {}).get("id", ""))))
+        if not isinstance(d, dict):
+            d = {}
+        errs = d.get("errors")
+        if isinstance(errs, str):
+            first = errs
+        else:
+            first = (errs or [{}])[0] if isinstance(errs, list) and errs else {}
+        if isinstance(first, dict):
+            ec = first.get("code", j.get("code"))
+            dm = first.get("displayMessage")
+        else:
+            ec, dm = j.get("code"), first
+        if isinstance(dm, dict):
+            dm = dm.get("id", "")
+        print(Dm("  gagal: %s - %s" % (ec, dm or "")))
         return
     j = j.get("data") or {}
     print(Gh("  berhasil! poin %s (delta %s)" % (j.get("points"), j.get("delta"))))
@@ -906,6 +920,9 @@ def poin_preset(jwt):
 
 def poin_menu():
     hdr("SmartPoin")
+    if not ensure():
+        print(Rd("  sesi mati — login dulu (1)"))
+        return
     ctx = poin_ctx()
     if not ctx:
         return
@@ -999,7 +1016,7 @@ def favorites():
         print("  " + kt("d", 7) + ("%-16s" % ("hapus" if fav else "-")) +
               kt("0", 7) + "kembali")
         c = input("  › ").strip().lower()
-        if c in ("0", ""):
+        if c in ("0", "", "x"):
             return
         if c == "a":
             rows = preset_unli5g28(None)
@@ -1012,7 +1029,10 @@ def favorites():
             if not n.isdigit() or not (1 <= int(n) <= len(rows)):
                 continue
             p = rows[int(n) - 1]
-            fav.append({"oid": p["oid"], "price": p["price"], "name": p["name"]})
+            fav.append({"oid": p["oid"], "price": p["price"], "name": p["name"],
+                        "validity": p.get("validity") or "",
+                        "pay": p.get("pay") or "",
+                        "category": p.get("category") or "promo"})
             jsave(FAVS, fav)
             print(Gh("  ✓ ditambah"))
         elif c == "d":
@@ -1026,9 +1046,16 @@ def favorites():
             if not (n.isdigit() and 1 <= int(n) <= len(fav)):
                 continue
             f = fav[int(n) - 1]
-            buy("", f.get("price"), True,
-                detail={"cloud": True, "oid": f.get("oid"), "price": f.get("price"),
-                        "name": f.get("name"), "validity": "28 Hari", "category": "promo"})
+            rec = {"cloud": True, "oid": f.get("oid"), "price": f.get("price"),
+                   "name": f.get("name"), "validity": f.get("validity") or "28 Hari",
+                   "category": f.get("category") or "promo", "pay": f.get("pay") or ""}
+            if not rec["pay"]:
+                for p in (preset_unli5g28(None) or []):
+                    if p.get("oid") == rec["oid"]:
+                        rec["pay"] = p.get("pay") or ""
+                        rec["validity"] = p.get("validity") or rec["validity"]
+                        break
+            buy("", rec["price"], True, detail=rec)
 
 
 def history():
