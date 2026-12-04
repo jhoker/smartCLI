@@ -10,7 +10,7 @@
    mysf cli · single file · termux ready
    powered by @enzlupi · 2027
 """
-import json, os, re, sys, time, uuid, base64
+import json, os, sys, time, uuid, base64
 from datetime import datetime
 
 try:
@@ -35,9 +35,7 @@ CLOUD = {
 _B = CLOUD["base"].rstrip("/")
 SFPAS_V4 = _B + "/g/sfpas"
 HELLO = _B + "/g/hello"
-INFO = _B + "/g/info"
 PURCHASE = _B + "/g/purchase"
-PAGGR = _B + "/g/paggr"
 
 HOME = os.path.expanduser("~")
 D = os.path.join(HOME, ".sf")
@@ -47,8 +45,6 @@ ACCT = os.path.join(D, "accounts")
 ACT = os.path.join(D, "active.json")
 FAVS = os.path.join(D, "favorites.json")
 HIST = os.path.join(D, "history.json")
-PKGC = os.path.join(D, "packages.json")
-PTS_CACHE = os.path.join(D, "poin.json")
 SNAP = os.path.join(D, "last_snap.json")
 
 
@@ -120,7 +116,8 @@ def sess():
 
 def tok():
     s = sess()
-    cands = [s.get("sfas_session"), s.get("access_token"), s.get("session")]
+    cands = [s.get("sfas_session"), s.get("access_token"), s.get("sfpas_session"),
+             s.get("session")]
     for c in (s.get("child") or []):
         if isinstance(c, dict):
             cands.append(c.get("session_id"))
@@ -156,7 +153,7 @@ def acct_list():
         if not isinstance(d, dict):
             continue
         mdn = d.get("mdn") or f[:-5]
-        e = jwt_exp(d.get("sfpas_session") or "")
+        e = jwt_exp(d.get("sfas_session") or d.get("access_token") or d.get("sfpas_session") or "")
         out.append({"mdn": mdn, "s": d,
                     "left": (e - int(time.time())) if e else -1})
     cur = acct_active()
@@ -169,18 +166,25 @@ def acct_active():
 
 
 def save_session(s):
-    a, b = s.get("sfas_session"), s.get("access_token")
-    ea, eb = jwt_exp(a or ""), jwt_exp(b or "")
-    if ea or eb:
-        best = a if (ea or 0) >= (eb or 0) else b
-        if best:
-            s["sfas_session"] = s["access_token"] = best
+    keys = ("sfas_session", "access_token", "sfpas_session")
+    best, be = None, None
+    for k in keys:
+        v = s.get(k)
+        e = jwt_exp(v or "") if isinstance(v, str) else None
+        if isinstance(v, str) and v and e is not None and (be is None or e > be):
+            best, be = v, e
+    if best is None:
+        best = next((s.get(k) for k in keys if isinstance(s.get(k), str) and s.get(k)), None)
+    if best:
+        for k in keys:
+            s[k] = best
     jsave(SESS, s)
     _ensure_acct_dir()
     m = s.get("mdn")
     if m:
         jsave(acct_path(m), s)
         jsave(ACT, {"mdn": m})
+    quota_invalidate()
 
 
 def acct_switch(mdn):
@@ -190,6 +194,7 @@ def acct_switch(mdn):
         return False
     jsave(SESS, d)
     jsave(ACT, {"mdn": mdn})
+    quota_invalidate()
     print(Gh("  ✓ pindah ke ") + B(mdn))
     return True
 
@@ -209,6 +214,7 @@ def acct_del(mdn):
             os.remove(SESS)
         if os.path.exists(ACT):
             os.remove(ACT)
+    quota_invalidate()
 
 
 def req(method, url, body=None, extra=None, timeout=30):
@@ -220,11 +226,20 @@ def req(method, url, body=None, extra=None, timeout=30):
          "X-Requested-With": "com.smartfren"}
     if extra:
         h.update(extra)
-    r = requests.request(method, url, headers=h, json=body, timeout=timeout)
     try:
-        return r.status_code, r.json()
+        r = requests.request(method, url, headers=h, json=body, timeout=timeout)
+    except requests.Timeout:
+        return 0, {"_error": "timeout ke gateway"}
+    except requests.RequestException as e:
+        return 0, {"_error": (str(e)[:160] or "koneksi gagal")}
+    try:
+        j = r.json()
     except Exception:
-        return r.status_code, {"_text": r.text[:300]}
+        j = {"_text": (r.text or "")[:300]}
+    if not isinstance(j, dict):
+        j = {"_data": j}
+    j["_http"] = r.status_code
+    return r.status_code, j
 
 
 def jwt_exp(t):
@@ -241,21 +256,41 @@ def remaining():
     return int(e - time.time()) if e else -1
 
 
+_REFRESH_GUARD = {"ts": 0.0}
+REFRESH_COOLDOWN = 12
+
+
 def refresh(quiet=True):
     s = sess()
     rt = s.get("refresh_token")
     if not rt:
+        if not quiet:
+            print(Rd("  tidak ada refresh_token — login ulang"))
         return False
-    code, j = req("POST", SFPAS_V4 + "/signin/refresh-token", body=None,
-                  extra={"Authorization": "Bearer " + rt})
+    try:
+        code, j = req("POST", SFPAS_V4 + "/signin/refresh-token", body=None,
+                      extra={"Authorization": "Bearer " + rt})
+    except Exception as e:
+        if not quiet:
+            print(Rd("  refresh gagal") + Dm(" — " + str(e)[:90]))
+        return False
+    if not isinstance(j, dict):
+        j = {}
+    if code != 200:
+        if not quiet:
+            err = j.get("_error") or j.get("message") or j.get("error") or ""
+            print(Rd("  refresh gagal") + Dm(" — HTTP %s %s" % (code, str(err)[:90])))
+        return False
     root = (j.get("data") or {})
     d = root.get("result") or root
     if not isinstance(d, dict) or not d.get("session_id"):
         if not quiet:
-            print(Rd("  refresh gagal"))
+            print(Rd("  refresh gagal") + Dm(" — sesi tidak kembali"))
         return False
-    s["sfpas_session"] = d["session_id"]
+    s["sfas_session"] = d["session_id"]
     s["access_token"] = d["session_id"]
+    if d.get("refresh_token"):
+        s["refresh_token"] = d["refresh_token"]
     if d.get("mdn"):
         s["mdn"] = d["mdn"]
     s["refreshed_at"] = int(time.time())
@@ -265,16 +300,26 @@ def refresh(quiet=True):
     return True
 
 
+
 def ensure():
     t = tok()
     if not t:
         return False
     r = remaining()
-    if r == -1 or r < 120:
+    if r != -1 and r >= 120:
+        return True
+    now = time.time()
+    if now - _REFRESH_GUARD["ts"] < REFRESH_COOLDOWN:
+        return r != -1 and r > 0
+    _REFRESH_GUARD["ts"] = now
+    try:
         refresh(quiet=False)
-        t = tok()
-        r = remaining()
+    except Exception as e:
+        print(Dm("  refresh error: ") + str(e)[:90])
+    t = tok()
+    r = remaining()
     return bool(t) and r > 0
+
 
 
 def login():
@@ -288,23 +333,20 @@ def login():
     if mdn.startswith("0"):
         mdn = "62" + mdn[1:]
 
-    s = sess()
+    otok = ""
     try:
         code, j = req("POST", HELLO,
                       {"grant_type": "onboarding", "params": ["string"], "lang": "id"},
                       None, timeout=20)
         if code == 200 and (j.get("data") or {}).get("token"):
-            s["onboarding_token"] = j["data"]["token"]
-            save_session(s)
+            otok = j["data"]["token"]
             print(Gh("  ✓ hello"))
     except Exception:
         pass
 
     extra = {}
-    if s.get("sfpas_session"):
-        extra["Sfpas-Session"] = s["sfpas_session"]
-    if s.get("onboarding_token"):
-        extra["Authorization"] = "Bearer " + s["onboarding_token"]
+    if otok:
+        extra["Authorization"] = "Bearer " + otok
 
     print(Dm("  minta OTP..."))
     code, j = req("POST", SFPAS_V4 + "/signin/mdn/request", {"mdn": mdn}, extra)
@@ -325,23 +367,45 @@ def login():
         print(Rd("  ✗ verify gagal"))
         print("  " + json.dumps(j)[:220])
         return
-    s["sfpas_session"] = d["session_id"]
-    s["access_token"] = d["session_id"]
+    s = {}                      # sesi baru — token akun lama nggak boleh kebawa
+    s["sfas_session"] = s["access_token"] = s["sfpas_session"] = d["session_id"]
     if d.get("refresh_token"):
         s["refresh_token"] = d["refresh_token"]
+    elif sess().get("mdn") == (d.get("mdn") or mdn):
+        s["refresh_token"] = sess().get("refresh_token")
+    if otok:
+        s["onboarding_token"] = otok
     s["mdn"] = d.get("mdn") or mdn
     s["refreshed_at"] = int(time.time())
     save_session(s)
-    print(Gh("  ✓ login sukses") + Dm("  sesi %d char" % len(s["sfpas_session"])))
+    print(Gh("  ✓ login sukses") + Dm("  sesi %d char" % len(d["session_id"])))
 
 
-def quota_data(tries=2):
+_QCACHE = {"ts": 0.0, "data": None, "mdn": None}
+QUOTA_TTL = 30
+
+
+def quota_invalidate():
+    _QCACHE["ts"] = 0.0
+    _QCACHE["data"] = None
+    _QCACHE["mdn"] = None
+
+
+def quota_data(tries=2, force=False):
+    now = time.time()
+    cur = (sess() or {}).get("mdn")
+    if (not force and _QCACHE["data"] is not None
+            and (now - _QCACHE["ts"]) < QUOTA_TTL
+            and _QCACHE.get("mdn") == cur):
+        return _QCACHE["data"]
     try:
         j = cloud_get("/v1/quota", json={
             "session": tok(),
             "refresh": (sess() or {}).get("refresh_token")}).json()
     except Exception:
         return {}, [], [], []
+    if not isinstance(j, dict):
+        j = {}
     ns = j.get("session")
     if ns and ns != tok():
         s = sess()
@@ -350,7 +414,14 @@ def quota_data(tries=2):
         save_session(s)
     if not j.get("ok"):
         return {}, [], [], []
-    return j.get("rc") or {}, j.get("bars") or [], j.get("aggr") or [], j.get("packs") or []
+    data = (j.get("rc") or {}, j.get("bars") or [],
+            j.get("aggr") or [], j.get("packs") or [])
+    if data[0]:
+        _QCACHE["ts"] = now
+        _QCACHE["data"] = data
+        _QCACHE["mdn"] = cur
+    return data
+
 
 
 def show_quota():
@@ -358,7 +429,7 @@ def show_quota():
     if not ensure():
         print(Rd("  sesi mati — login dulu (1)"))
         return
-    rc, bars, aggr, packs = quota_data()
+    rc, bars, aggr, packs = quota_data(force=True)
     if not rc:
         print(Rd("  gagal ambil data"))
         return
@@ -383,7 +454,7 @@ def show_quota():
         rows.sort(key=lambda r: (r[0] is None, r[0] or datetime.now()))
 
         print()
-        print(B("  paket aktif ") + Dm("· %d" % len(packs)))
+        print(B("  paket aktif ") + Dm("· %d paket · %d baris" % (len(packs), len(rows))))
         hr(54)
         for dt, nm, n in rows:
             short = nm
@@ -415,6 +486,10 @@ def show_quota():
                 ((b.get("amount") or "") + " " + (b.get("unit") or "")).strip())
             exp = b.get("expDate") or ""
             print((line + " " + Dm(exp)).rstrip() if exp else line.rstrip())
+    _bl = {(b.get("label") or "").strip().lower() for b in (bars or [])}
+    _bl.discard("")
+    aggr = [a for a in (aggr or [])
+            if (a.get("label") or a.get("benName") or "").strip().lower() not in _bl]
     if aggr:
         print()
         print(B("  benefit"))
@@ -442,19 +517,14 @@ def _table(rows, page, per=12):
     for i in range(lo, hi):
         p = rows[i]
         star = ""
-        pay = Gh(" Q") if p.get("pay") == "qris" else ""
+        pay = (" " + Gh("Q")) if p.get("pay") == "qris" else ""
         ket = p.get("name") or ""
         print("  %2d  %10s  %-9s  %s%s%s" % (
             i + 1, "Rp" + format(p.get("price") or 0, ","),
-            (p.get("validity") or "")[:9], ket[:28], star, pay))
+            (p.get("validity") or "")[:9], ket[:28].ljust(28), star, pay))
     print(Dm("  " + "─" * 58))
     print(Dm("  %d paket · hal %d/%d" % (total, page + 1, pages)))
     return lo, hi, pages
-
-
-def mask(code):
-    c = (code or "").upper()
-    return (c[:4] + "•" * max(0, len(c) - 4)) if c else ""
 
 
 def cloud_on():
@@ -548,6 +618,7 @@ def cloud_buy(price, oid=""):
               "mdn": s.get("mdn", ""), "code": "", "price": int(price),
               "ok": ok, "msg": msg[:110]})
     jsave(HIST, h[-300:])
+    quota_invalidate()
     return ok
 
 
@@ -562,13 +633,17 @@ def preset_unli5g28(pk):
                         "desc": "Promo dari server.", "benefits": []}
                        for p in cp if p.get("price")],
                       key=lambda x: x["price"])
+    return []
+
+
 def show_packages():
     hdr("DAFTAR PAKET")
     base = preset_unli5g28(None)
     if not base:
         print(Rd("  daftar promo kosong — server nggak jawab"))
         return
-    label = Y("Unlimited 5G · 28 Hari")
+    pays = {(p.get("pay") or "pulsa").strip().lower() for p in base}
+    label = "Promo server · " + ("pulsa + QRIS" if "qris" in pays else "pulsa")
     q, page = "", 0
 
     while True:
@@ -605,14 +680,28 @@ def show_packages():
         if sel == "?":
             print()
             print(Dm("  nomor   pilih paket     /teks   cari"))
-            print(Dm("  p / n   halaman         m       cek kode manual"))
-            print(Dm("  x       keluar"))
+            print(Dm("  p / n   halaman         m       beli pakai harga"))
+            print(Dm("  v       cek SKU         x       keluar"))
             continue
         if sel == "m":
-            c = input("  kode paket: ").strip().upper()
-            if c:
-                return buy(c, None, True)
-            continue
+            v = input("  harga (Rp): ").strip()
+            if not v.isdigit() or int(v) <= 0:
+                print(Rd("  harga harus angka"))
+                continue
+            cand = [p for p in base if int(p.get("price") or 0) == int(v)]
+            if not cand:
+                print(Rd("  nggak ada paket di harga itu"))
+                continue
+            if len(cand) == 1:
+                p = cand[0]
+                return buy(p.get("code"), p.get("price"), True, detail=p)
+            for i, p in enumerate(cand, 1):
+                print("  %d) %-9s %s" % (i, "Rp" + format(p["price"], ","), p["name"]))
+            n = input("  nomor: ").strip()
+            if not (n.isdigit() and 1 <= int(n) <= len(cand)):
+                continue
+            p = cand[int(n) - 1]
+            return buy(p.get("code"), p.get("price"), True, detail=p)
         if sel == "v":
             c = input("  kode yang mau dicek: ").strip().upper()
             if not c:
@@ -634,15 +723,25 @@ def show_packages():
 
 
 def probe_code(code, price):
+    code = (code or "").strip().upper()
+    if not code:
+        print(Rd("  kode kosong"))
+        return
     try:
-        rc, _, _, _ = quota_data()
-        saldo = int(rc.get("balance") or 0)
+        rc, _, _, _ = quota_data(force=True)
     except Exception:
-        saldo = 0
+        rc = None
+    if not isinstance(rc, dict) or not rc:
+        print(Rd("  gagal cek saldo — probe dibatalkan"))
+        return
+    saldo = int(rc.get("balance") or 0)
     if saldo > 0:
         print(Rd("  saldo Rp%s — probe bisa kepotong pulsa, dibatalkan" % format(saldo, ",")))
         return
     s = tok()
+    if not s:
+        print(Rd("  sesi kosong — login dulu"))
+        return
 
     def _one():
         _, j = req("POST", PURCHASE + "/buy-package-by-balance?buyPackageByBalance",
@@ -650,22 +749,33 @@ def probe_code(code, price):
                     "method": "buyPackageByBalance",
                     "params": [s, "", "id", "", code, int(price), ""]},
                    {"Authorization": "Session " + s})
-        res = j.get("result") or {}
+        if not isinstance(j, dict):
+            return ""
+        if j.get("_error"):
+            return "ERR " + str(j["_error"])
+        res = j.get("result")
+        raw = ""
         if isinstance(res, str):
+            raw = res
             try:
                 res = json.loads(res)
             except Exception:
-                pass
-        return str(res.get("msg") or j.get("_text") or "")
+                res = {}
+        if not isinstance(res, dict):
+            res = {}
+        return str(res.get("msg") or raw or j.get("_text") or "")
 
     msg = _one()
+    if msg.startswith("ERR"):
+        print(Rd("  gagal hubungi gateway") + Dm(" — " + msg[4:][:110]))
+        return
     if "mencukupi" not in msg:
         time.sleep(2.0)
         msg = _one()
     if "mencukupi" in msg:
         print(Gh("  ✓ VALID") + Dm(" — SKU diterima, cuma saldo kurang"))
     else:
-        print(Rd("  ✗ DITOLAK") + Dm(" — " + msg[:110]))
+        print(Rd("  ✗ DITOLAK") + Dm(" — " + (msg[:110] or "(tanpa pesan)")))
 
 
 def buy(code, price=None, confirm=True, detail=None):
@@ -690,14 +800,21 @@ def buy(code, price=None, confirm=True, detail=None):
         print()
         print("  %-9s %s" % ("harga", "Rp" + format(price, ",")))
         pm = cloud_opts(oid, price)
+        pay = (rec.get("pay") or "pulsa").strip().lower()
         print("  " + Dm("─" * 44))
-        print("   1  Pulsa")
+        if pay != "qris":
+            print("   1  Pulsa")
+        else:
+            print("   " + Dm("1  Pulsa · khusus QRIS, nggak bisa"))
         if pm:
             print("   2  Online  " + Dm("· QRIS / e-wallet / VA / kartu"))
         print("   0  Batal")
         a = input("  pilih › ").strip()
         if a in ("", "0", "n"):
             print(Dm("  batal"))
+            return False
+        if a == "1" and pay == "qris":
+            print(Rd("  paket ini cuma bisa lewat QRIS / online"))
             return False
         if a == "2" and pm:
             print()
@@ -721,7 +838,11 @@ def pay_online(code, price, method="QRIS", oid=""):
     if not cloud_on():
         print(Rd("  server belum diset"))
         return False
+    if not ensure():
+        print(Rd("  sesi mati — login dulu"))
+        return False
     return cloud_qr(oid, price, method)
+
 
 
 def poin_ctx():
@@ -733,78 +854,6 @@ def poin_ctx():
         print(Dm("  smartpoin: %s" % (j.get("message") or "gagal")))
         return None
     return j.get("jwt"), j.get("poin"), j.get("tier")
-
-
-def pw_get(jwt, path):
-    try:
-        j = cloud_get("/v1/poin/get", json={"jwt": jwt, "path": path}).json()
-    except Exception:
-        return 500, {}
-    return j.get("code") or 500, j.get("data") or {}
-
-
-def poin_owned(jwt):
-    ids, page = set(), 1
-    while page <= 3:
-        _, j = pw_get(jwt, "/api/v3/vouchers?limit=24&page=%d" % page)
-        vs = (j or {}).get("vouchers") or []
-        for v in vs:
-            rid = v.get("rewardId") or v.get("id")
-            if rid:
-                ids.add(int(rid))
-        if len(vs) < 24:
-            break
-        page += 1
-    return ids
-
-
-def poin_all(jwt):
-    out = {}
-    for x in (jload(PTS_CACHE, []) or []):
-        if x.get("id"):
-            out[int(x["id"])] = x
-    page = 1
-    while page <= 8:
-        _, j = pw_get(jwt, "/api/v3/rewards?limit=24&page=%d" % page)
-        for x in (j or {}).get("rewards") or []:
-            out[int(x["id"])] = x
-        if page >= ((j or {}).get("totalPage") or 1):
-            break
-        page += 1
-    return out
-
-
-def poin_detail(jwt, rid):
-    code, j = pw_get(jwt, "/api/v3/rewards/%d" % int(rid))
-    if code != 200:
-        return None
-    rw = (j or {}).get("reward") or {}
-    rw["_eligible"] = (j or {}).get("isEligible")
-    rw["_waiting"] = (j or {}).get("isInWaitingTime")
-    return rw
-
-
-def poin_list(rows, own, limit=None, needle=None):
-    sel = list(rows.values())
-    if limit is not None:
-        sel = [x for x in sel if (x.get("price") or 0) <= limit]
-    if needle:
-        sel = [x for x in sel if needle.lower() in (x.get("name") or "").lower()]
-    sel.sort(key=lambda v: (v.get("price") or 0, int(v["id"])))
-    if not sel:
-        print(Dm("  tidak ada yang cocok"))
-        return
-    print(Dm("  %-40s %5s %5s  %s" % ("hadiah", "poin", "stok", "status")))
-    print(Dm("  " + "─" * 60))
-    for x in sel[:60]:
-        rid = int(x["id"])
-        cat = ",".join(x.get("rewardCategoryName") or x.get("cat") or [])[:0]
-        tag = Cy("PUNYA") if rid in own else Gh("bisa")
-        print("  %-40s %5s %5s  %s" % (
-            (x.get("name") or "")[:40], x.get("price"),
-            x.get("stockPercentage") if x.get("stockPercentage") is not None else "-", tag))
-    if len(sel) > 60:
-        print(Dm("  ... %d lagi (pakai filter / cari)" % (len(sel) - 60)))
 
 
 def poin_claim(jwt, n, rw):
@@ -929,7 +978,6 @@ def accounts_menu():
             else:
                 if input("  hapus %s? (YA/n): " % mdn).strip().upper() == "YA":
                     acct_del(mdn)
-                    print(Gh("  ✓ dihapus"))
 
 
 def favorites():
@@ -955,6 +1003,9 @@ def favorites():
             return
         if c == "a":
             rows = preset_unli5g28(None)
+            if not rows:
+                print(Rd("  daftar promo kosong — server nggak jawab"))
+                continue
             for i, p in enumerate(rows, 1):
                 print("  %d) %-9s %s" % (i, "Rp" + format(p["price"], ","), p["name"]))
             n = input("  nomor: ").strip()
@@ -996,12 +1047,6 @@ def history():
                Dm((it.get("msg") or "")[:32])))
     if h:
         print(Dm("\n  total %d transaksi" % len(h)))
-
-
-def _box(txt, color=None):
-    t = (" " + txt)
-    t = t + " " * max(0, W - len(t))
-    return B("  │") + (color(t) if color else t) + B("│")
 
 
 def draw():
@@ -1099,12 +1144,18 @@ if __name__ == "__main__":
         elif a and a[0] in ("kuota", "quota", "q"):
             if ensure():
                 show_quota()
+            else:
+                print(Rd("  sesi mati — login dulu (sf.py)"))
         elif a and a[0] in ("paket", "packages", "p"):
             if ensure():
                 show_packages()
+            else:
+                print(Rd("  sesi mati — login dulu (sf.py)"))
         elif a and a[0] in ("poin", "point", "pt"):
             if ensure():
                 poin_menu()
+            else:
+                print(Rd("  sesi mati — login dulu (sf.py)"))
         elif a and a[0] in ("help", "-h", "--help", "h"):
             print()
             print(B("  mysf cli") + Dm("  ·  powered by @enzlupi · 2027"))
@@ -1119,3 +1170,5 @@ if __name__ == "__main__":
             main()
     except (KeyboardInterrupt, EOFError):
         print(Dm("\n  batal\n"))
+    except requests.RequestException as e:
+        print(Rd("\n  jaringan bermasalah — ") + str(e)[:120])
