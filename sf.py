@@ -50,7 +50,8 @@ SNAP = os.path.join(D, "last_snap.json")
 
 def snap_load():
     try:
-        return json.load(open(SNAP))
+        with open(SNAP) as f:
+            return json.load(f)
     except Exception:
         return {}
 
@@ -59,7 +60,8 @@ def snap_save(d):
     try:
         old = snap_load()
         old.update({k: v for k, v in d.items() if v not in (None, "", "-")})
-        json.dump(old, open(SNAP, "w"))
+        with open(SNAP, "w") as f:
+            json.dump(old, f)
     except Exception:
         pass
 
@@ -97,13 +99,15 @@ def hdr(t):
 
 def jload(p, d):
     try:
-        return json.load(open(p))
+        with open(p) as f:
+            return json.load(f)
     except Exception:
         return d
 
 
 def jsave(p, o):
-    json.dump(o, open(p, "w"), indent=1, ensure_ascii=False)
+    with open(p, "w") as f:
+        json.dump(o, f, indent=1, ensure_ascii=False)
     try:
         os.chmod(p, 0o600)
     except Exception:
@@ -728,6 +732,9 @@ def probe_code(code, price):
     code = (code or "").strip().upper()
     if not code:
         print(Rd("  kode kosong"))
+        return
+    if not ensure():
+        print(Rd("  sesi mati — login dulu (sf.py)"))
         return
     try:
         rc, _, _, _ = quota_data(force=True)
