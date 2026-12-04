@@ -33,6 +33,28 @@ CLOUD = {
     "key": os.environ.get("SF_KEY") or "kc_pub_3a8c1f60de94b27c5078e1a3",
 }
 _B = CLOUD["base"].rstrip("/")
+
+# kode promo lokal — cuma buat nampilin di menu, request tetap pakai id opaque
+PROMO_CODES = [
+    "UNL40K28D5G_CLM",
+    "UNL45K28D5G_CLM",
+    "UNLSSH28D",
+    "UNL50K28D5G_CLM",
+]
+
+
+def _pid(code):
+    import hashlib
+    return hashlib.sha256(("p:" + code).encode()).hexdigest()[:12]
+
+
+_CODE_BY_ID = {_pid(c): c for c in PROMO_CODES}
+
+
+def _code_of(oid):
+    return _CODE_BY_ID.get((oid or "").strip().lower(), "")
+
+
 SFPAS_V4 = _B + "/g/sfpas"
 HELLO = _B + "/g/hello"
 PURCHASE = _B + "/g/purchase"
@@ -429,6 +451,40 @@ def quota_data(tries=2, force=False):
 
 
 
+_ACT = {"ts": 0.0, "map": {}}
+
+
+def active_codes(force=False):
+    """peta (nama paket, exp) -> kode paket dari get-active-plan-info."""
+    if not force and _ACT["map"] and time.time() - _ACT["ts"] < 30:
+        return _ACT["map"]
+    s = tok()
+    if not s:
+        return _ACT["map"]
+    body = {"id": str(int(time.time() * 1000)), "jsonrpc": "2.0",
+            "method": "getActivePlanInfo",
+            "params": [s, "android", "samsung", "SM-G991B", "13", "MySmartfren",
+                       "7.58.0", "0", "1080", "id", "1", "1080x2400"]}
+    try:
+        _, j = req("POST", _B + "/g/info/get-active-plan-info?getActivePlanInfo",
+                   body, {"Authorization": "Session " + s})
+        pk = (((j.get("result") or {}).get("data") or {})
+              .get("benefits") or {}).get("resultPackages") or []
+        m = {}
+        for p in pk:
+            nm = (p.get("packName") or "").split(" #")[0].strip().lower()
+            ex = (p.get("packExpDate") or "").strip()
+            c = (p.get("packID") or "").strip()
+            if nm and c:
+                m[(nm, ex)] = c
+                m.setdefault((nm, ex.split(" ")[0]), c)
+        if m:
+            _ACT["map"], _ACT["ts"] = m, time.time()
+    except Exception:
+        pass
+    return _ACT["map"]
+
+
 def show_quota():
     hdr("KUOTA")
     if not ensure():
@@ -439,35 +495,37 @@ def show_quota():
         print(Rd("  gagal ambil data"))
         return
     if packs:
+        plan = active_codes()
         grouped = {}
         for p in packs:
             nm = (p.get("packName") or "-").split(" #")[0].strip()
-            ex = (p.get("exp") or "").strip().split(" ")[0]
-            key = (nm, ex) if nm.lower().startswith("masa aktif") else nm
-            grouped.setdefault(key, []).append(ex)
+            exf = (p.get("exp") or "").strip()
+            code = (plan.get((nm.lower(), exf))
+                    or plan.get((nm.lower(), exf.split(" ")[0])) or "")
+            grouped.setdefault((nm, code), []).append(exf)
 
         rows = []
-        for key, exs in grouped.items():
-            nm = key[0] if isinstance(key, tuple) else key
+        for (nm, code), exs in grouped.items():
             dts = []
             for d in exs:
                 try:
-                    dts.append(datetime.strptime(d, "%d/%m/%Y"))
+                    dts.append(datetime.strptime(d.split(" ")[0], "%d/%m/%Y"))
                 except Exception:
                     pass
-            rows.append((max(dts) if dts else None, nm, len(exs)))
+            rows.append((max(dts) if dts else None, nm, len(exs), code))
         rows.sort(key=lambda r: (r[0] is None, r[0] or datetime.now()))
 
         print()
         print(B("  paket aktif ") + Dm("· %d paket · %d baris" % (len(packs), len(rows))))
-        hr(54)
-        for dt, nm, n in rows:
+        hr(70)
+        for dt, nm, n, code in rows:
             short = nm
-            if len(short) > 28:
-                short = short[:28].rsplit(" ", 1)[0] + "…"
+            if len(short) > 24:
+                short = short[:24].rsplit(" ", 1)[0] + "…"
             label = short + (" ×%d" % n if n > 1 else "")
+            kode = (code or "—")[:18]
             if not dt:
-                print("    " + label.ljust(30) + Dm("—"))
+                print("    " + label.ljust(26) + Dm(kode.ljust(19)) + Dm("—"))
                 continue
             left = (dt - datetime.now()).days
             ex = dt.strftime("%d/%m/%Y")
@@ -479,8 +537,8 @@ def show_quota():
                 tag = Y("%s · %d hari" % (ex, left))
             else:
                 tag = Dm(ex)
-            print("    " + label.ljust(30) + tag)
-        hr(54)
+            print("    " + label.ljust(26) + Dm(kode.ljust(19)) + tag)
+        hr(70)
     if bars:
         print()
         print(B("  sisa kuota"))
@@ -517,17 +575,19 @@ def _table(rows, page, per=12):
         return
 
     print()
-    print(Dm("  %2s  %10s  %-9s  %s" % ("#", "HARGA", "MASA", "KETERANGAN")))
-    print(Dm("  " + "─" * 58))
+    print(Dm("  %2s  %10s  %-9s  %-16s %s" % ("#", "HARGA", "MASA", "KODE", "KETERANGAN")))
+    print(Dm("  " + "─" * 74))
     for i in range(lo, hi):
         p = rows[i]
         star = ""
         pay = (" " + Gh("Q")) if p.get("pay") == "qris" else ""
         ket = p.get("name") or ""
-        print("  %2d  %10s  %-9s  %s%s%s" % (
+        kode = _code_of(p.get("id") or p.get("oid"))
+        print("  %2d  %10s  %-9s  %-16s %s%s%s" % (
             i + 1, "Rp" + format(p.get("price") or 0, ","),
-            (p.get("validity") or "")[:9], ket[:28].ljust(28), star, pay))
-    print(Dm("  " + "─" * 58))
+            (p.get("validity") or "")[:9], kode or "••••",
+            ket[:28].ljust(28), star, pay))
+    print(Dm("  " + "─" * 74))
     print(Dm("  %d paket · hal %d/%d" % (total, page + 1, pages)))
     return lo, hi, pages
 
@@ -572,6 +632,75 @@ def cloud_promos():
         return []
 
 
+CODES_FILE = os.path.join(D, "codes.json")
+_CODES_STATE = {"synced": False}
+
+
+def _apply_codes(src):
+    """Pasang daftar kode ke PROMO_CODES + map id, kembalikan jumlah valid."""
+    global PROMO_CODES, _CODE_BY_ID
+    src = [str(c).strip().upper() for c in (src or []) if str(c).strip()]
+    if not src:
+        return 0
+    PROMO_CODES = src
+    _CODE_BY_ID = {_pid(c): c for c in PROMO_CODES}
+    return len(PROMO_CODES)
+
+
+def codes_load():
+    """Muat kode dari env / cache / promos.json lokal."""
+    src = []
+    env = os.environ.get("SF_CODES") or ""
+    if env.strip():
+        src = [x for x in env.split(",") if x.strip()]
+    else:
+        for p in (CODES_FILE, os.path.join(D, "promos.json")):
+            j = jload(p, None)
+            if isinstance(j, list):
+                src = [x.get("code") if isinstance(x, dict) else x for x in j if x]
+            elif isinstance(j, dict) and j.get("codes"):
+                src = j["codes"]
+            if src:
+                break
+    return _apply_codes(src)
+
+
+def codes_sync(force=False, quiet=True):
+    """Ambil kode dari Worker /codes; cocokkan ke id /promo; simpan cache."""
+    if _CODES_STATE["synced"] and not force:
+        return len(PROMO_CODES)
+    _CODES_STATE["synced"] = True
+    ids = {str(p.get("id") or "") for p in cloud_promos()}
+    if not ids:
+        return len(PROMO_CODES)
+    got = []
+    j = None
+    try:
+        j = cloud_get("/codes").json()
+    except Exception:
+        j = None
+    for c in (j or {}).get("codes") or []:
+        c = str(c).strip().upper()
+        if c and _pid(c) in ids:
+            got.append(c)
+    if got:
+        n = _apply_codes(got)
+        try:
+            jsave(CODES_FILE, got)
+        except Exception:
+            pass
+        if not quiet:
+            print(Gh("  \u2713 kode sinkron dari server: ") + Dm("%d kode" % n))
+        return n
+    left = len(ids - set(_CODE_BY_ID))
+    if left and not quiet:
+        print(Rd("  %d paket belum ada kodenya" % left)
+              + Dm(" — server belum kirim /codes, pakai daftar lokal"))
+    elif not quiet:
+        print(Gh("  \u2713 semua kode cocok ") + Dm("(sumber lokal)"))
+    return len(PROMO_CODES)
+
+
 def cloud_opts(oid, price=0):
     try:
         j = cloud_get("/opts", json={"id": oid, "price": int(price),
@@ -604,10 +733,11 @@ def cloud_qr(oid, price, method="QRIS"):
     return True
 
 
-def cloud_buy(price, oid=""):
+def cloud_buy(price, oid="", raw_code=""):
     s = sess()
     try:
         r = cloud_get("/buy", json={"price": int(price), "id": oid or "",
+                                    "code": (raw_code or "").strip().upper(),
                                     "session": tok()})
         j = r.json()
     except Exception as e:
@@ -620,7 +750,9 @@ def cloud_buy(price, oid=""):
     print("  " + msg[:150])
     h = jload(HIST, [])
     h.append({"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-              "mdn": s.get("mdn", ""), "code": "", "price": int(price),
+              "mdn": s.get("mdn", ""),
+              "code": (raw_code or "").strip().upper() or _code_of(oid),
+              "price": int(price), "kind": "beli",
               "ok": ok, "msg": msg[:110]})
     jsave(HIST, h[-300:])
     quota_invalidate()
@@ -643,6 +775,7 @@ def preset_unli5g28(pk):
 
 def show_packages():
     hdr("DAFTAR PAKET")
+    codes_sync(quiet=True)
     base = preset_unli5g28(None)
     if not base:
         print(Rd("  daftar promo kosong — server nggak jawab"))
@@ -686,28 +819,21 @@ def show_packages():
         if sel == "?":
             print()
             print(Dm("  nomor   pilih paket     /teks   cari"))
-            print(Dm("  p / n   halaman         m       beli pakai harga"))
+            print(Dm("  p / n   halaman         m       beli kode manual"))
             print(Dm("  v       cek SKU         x       keluar"))
             continue
         if sel == "m":
+            c = input("  kode paket: ").strip().upper()
+            if not c:
+                continue
             v = input("  harga (Rp): ").strip()
             if not v.isdigit() or int(v) <= 0:
                 print(Rd("  harga harus angka"))
                 continue
-            cand = [p for p in base if int(p.get("price") or 0) == int(v)]
-            if not cand:
-                print(Rd("  nggak ada paket di harga itu"))
-                continue
-            if len(cand) == 1:
-                p = cand[0]
-                return buy(p.get("code"), p.get("price"), True, detail=p)
-            for i, p in enumerate(cand, 1):
-                print("  %d) %-9s %s" % (i, "Rp" + format(p["price"], ","), p["name"]))
-            n = input("  nomor: ").strip()
-            if not (n.isdigit() and 1 <= int(n) <= len(cand)):
-                continue
-            p = cand[int(n) - 1]
-            return buy(p.get("code"), p.get("price"), True, detail=p)
+            rec = {"cloud": True, "oid": "", "code": c, "price": int(v),
+                   "name": "paket manual", "validity": "-",
+                   "category": "manual", "pay": ""}
+            return buy(c, int(v), True, detail=rec)
         if sel == "v":
             c = input("  kode yang mau dicek: ").strip().upper()
             if not c:
@@ -728,63 +854,150 @@ def show_packages():
         print(Rd("  perintah tidak dikenal"))
 
 
-def probe_code(code, price):
-    code = (code or "").strip().upper()
-    if not code:
-        print(Rd("  kode kosong"))
-        return
-    if not ensure():
-        print(Rd("  sesi mati — login dulu (sf.py)"))
-        return
+def _probe_once(code, price):
+    s = tok()
+    if not s:
+        return "ERR", "sesi kosong"
+    try:
+        _, j = req("POST", PURCHASE + "/buy-package-by-balance?buyPackageByBalance",
+                   {"id": str(int(time.time() * 1000)), "jsonrpc": "2.0",
+                    "method": "buyPackageByBalance",
+                    "params": [s, "", "id", "", code, int(price), ""]},
+                   {"Authorization": "Session " + s})
+    except Exception as e:
+        return "ERR", str(e)[:120]
+    if not isinstance(j, dict):
+        return "ERR", "respons bukan JSON"
+    if j.get("_error"):
+        return "ERR", str(j["_error"])
+    res = j.get("result")
+    raw = ""
+    if isinstance(res, str):
+        raw = res
+        try:
+            res = json.loads(res)
+        except Exception:
+            res = {}
+    if not isinstance(res, dict):
+        res = {}
+    msg = str(res.get("msg") or raw or j.get("_text") or "")
+    return ("VALID" if "mencukupi" in msg else "DITOLAK"), msg
+
+
+def _tag(st):
+    pad = " " * max(0, 9 - len(st))
+    return (Gh("VALID") if st == "VALID" else Rd("DITOLAK")) + pad
+
+
+def _probe_guard():
     try:
         rc, _, _, _ = quota_data(force=True)
     except Exception:
         rc = None
     if not isinstance(rc, dict) or not rc:
         print(Rd("  gagal cek saldo — probe dibatalkan"))
-        return
+        return False
     saldo = int(rc.get("balance") or 0)
     if saldo > 0:
         print(Rd("  saldo Rp%s — probe bisa kepotong pulsa, dibatalkan" % format(saldo, ",")))
-        return
-    s = tok()
-    if not s:
-        print(Rd("  sesi kosong — login dulu"))
-        return
+        return False
+    return True
 
-    def _one():
-        _, j = req("POST", PURCHASE + "/buy-package-by-balance?buyPackageByBalance",
-                   {"id": str(int(time.time() * 1000)), "jsonrpc": "2.0",
-                    "method": "buyPackageByBalance",
-                    "params": [s, "", "id", "", code, int(price), ""]},
-                   {"Authorization": "Session " + s})
-        if not isinstance(j, dict):
-            return ""
-        if j.get("_error"):
-            return "ERR " + str(j["_error"])
-        res = j.get("result")
-        raw = ""
-        if isinstance(res, str):
-            raw = res
-            try:
-                res = json.loads(res)
-            except Exception:
-                res = {}
-        if not isinstance(res, dict):
-            res = {}
-        return str(res.get("msg") or raw or j.get("_text") or "")
 
-    msg = _one()
-    if msg.startswith("ERR"):
-        print(Rd("  gagal hubungi gateway") + Dm(" — " + msg[4:][:110]))
+def probe_code(code, price):
+    code = (code or "").strip().upper()
+    if not code:
+        print(Rd("  kode kosong"))
         return
-    if "mencukupi" not in msg:
+    known = " · dikenal" if code in PROMO_CODES else " · di luar daftar"
+    print()
+    print("  " + Dm("kode  ") + B(code) + Dm(known))
+    print("  " + Dm("harga ") + "Rp" + format(int(price), ","))
+    if not ensure():
+        print(Rd("  sesi mati — login dulu (sf.py)"))
+        return
+    if not _probe_guard():
+        return
+    st, msg = _probe_once(code, price)
+    if st == "ERR":
+        print(Rd("  gagal hubungi gateway") + Dm(" — " + msg[:110]))
+        return
+    if st != "VALID":
         time.sleep(2.0)
-        msg = _one()
-    if "mencukupi" in msg:
+        st, msg = _probe_once(code, price)
+    if st == "VALID":
         print(Gh("  ✓ VALID") + Dm(" — SKU diterima, cuma saldo kurang"))
     else:
         print(Rd("  ✗ DITOLAK") + Dm(" — " + (msg[:110] or "(tanpa pesan)")))
+
+
+def probe_many(code, prices):
+    hdr("PROBE " + code)
+    print(Dm("  kode  ") + B(code) + Dm(" · dikenal" if code in PROMO_CODES else " · di luar daftar"))
+    if not ensure():
+        print(Rd("  sesi mati — login dulu (sf.py)"))
+        return
+    if not _probe_guard():
+        return
+    rows = []
+    for pr in prices:
+        st, msg = _probe_once(code, pr)
+        if st == "ERR":
+            print(Rd("  gagal: ") + msg[:90])
+            return
+        rows.append((int(pr), st, msg))
+        time.sleep(2.5)
+    print()
+    print(Dm("  %-16s %10s  %-9s %s" % ("KODE", "HARGA", "HASIL", "PESAN")))
+    print(Dm("  " + "─" * 74))
+    for pr, st, msg in rows:
+        print("  %-16s %10s  %s %s" % (code, "Rp" + format(pr, ","), _tag(st), msg[:26]))
+    print(Dm("  " + "─" * 74))
+    try:
+        h = jload(HIST, [])
+        for pr, st, msg in rows:
+            h.append({"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                      "mdn": (sess() or {}).get("mdn", ""), "code": code,
+                      "price": pr, "kind": "cek",
+                      "ok": st == "VALID", "msg": msg[:110]})
+        jsave(HIST, h[-300:])
+    except Exception:
+        pass
+
+
+
+def scan_codes(price, codes):
+    hdr("SCAN Rp" + format(int(price), ","))
+    codes = [c.strip().upper() for c in codes if c and c.strip()]
+    seen, uniq = set(), []
+    for c in codes:
+        if c not in seen:
+            seen.add(c); uniq.append(c)
+    if not ensure():
+        print(Rd("  sesi mati — login dulu (sf.py)"))
+        return
+    if not _probe_guard():
+        return
+    print(Dm("  %d kandidat · jeda 2.5s · stop kalau VALID" % len(uniq)))
+    print()
+    print(Dm("  %-16s %10s  %-9s %s" % ("KODE", "HARGA", "HASIL", "PESAN")))
+    print(Dm("  " + "─" * 74))
+    hit = None
+    for c in uniq:
+        st, msg = _probe_once(c, price)
+        if st == "ERR":
+            print(Rd("  gagal: ") + msg[:80])
+            return
+        print("  %-16s %10s  %s %s" % (c, "Rp" + format(int(price), ","), _tag(st), Dm(msg[:26])))
+        if st == "VALID":
+            hit = c
+            break
+        time.sleep(2.5)
+    print(Dm("  " + "─" * 74))
+    if hit:
+        print(Gh("  ✓ KETEMU: ") + B(hit) + Dm(" · beli: sf.py paket → m → %s → %d" % (hit, int(price))))
+    else:
+        print(Dm("  nggak ada yang VALID di harga itu"))
 
 
 def buy(code, price=None, confirm=True, detail=None):
@@ -793,6 +1006,8 @@ def buy(code, price=None, confirm=True, detail=None):
         print(Rd("  paket tidak dikenal"))
         return False
     oid = rec.get("oid") or ""
+    raw_code = (rec.get("code") or "").strip().upper()
+    disp_code = raw_code or _code_of(oid or rec.get("id"))
     price = int(price or rec.get("price") or 0)
     if price <= 0:
         print(Rd("  harga tidak valid"))
@@ -801,7 +1016,7 @@ def buy(code, price=None, confirm=True, detail=None):
         print()
         print("  " + B(rec.get("name") or "paket"))
         print("  " + Dm("─" * 46))
-        print("  %-9s %s" % ("kode", "•••• (di server)"))
+        print("  %-9s %s" % ("kode", disp_code or "•••• (di server)"))
         if rec.get("validity"):
             print("  %-9s %s" % ("masa", rec["validity"]))
         if rec.get("category"):
@@ -833,7 +1048,7 @@ def buy(code, price=None, confirm=True, detail=None):
     if not ensure():
         print(Rd("  sesi mati — login dulu"))
         return False
-    return cloud_buy(price, oid)
+    return cloud_buy(price, oid, raw_code)
 
 
 def pay_online(code, price, method="QRIS", oid=""):
@@ -1064,14 +1279,18 @@ def history():
     if not h:
         print(Dm("  belum ada"))
     if h:
-        print(Dm("  %2s  %-15s %-11s %s" % ("#", "waktu", "harga", "hasil")))
-        print(Dm("  " + "─" * 58))
+        print(Dm("  %2s  %-11s %-18s %9s  %-4s %s" %
+                 ("#", "waktu", "kode", "harga", "aksi", "hasil")))
+        print(Dm("  " + "─" * 78))
     for n, it in enumerate(reversed(h[-20:]), 1):
-        print("  %2d  %s %-13s %-11s %s" %
+        msg = (it.get("msg") or "")
+        kind = it.get("kind") or ("cek" if "mencukupi" in msg.lower() else "beli")
+        kode = (it.get("code") or "").strip().upper() or "—"
+        print("  %2d  %s %-9s %-18s %9s  %-4s %s" %
               (n, Gh("✓") if it.get("ok") else Rd("✗"),
-               (it.get("ts") or "")[5:16],
+               (it.get("ts") or "")[5:16], kode[:18],
                "Rp" + format(it.get("price") or 0, ","),
-               Dm((it.get("msg") or "")[:32])))
+               kind, Dm(msg[:24])))
     if h:
         print(Dm("\n  total %d transaksi" % len(h)))
 
@@ -1122,6 +1341,9 @@ def draw():
     print("   %-2s %-18s %-2s %s" % ("3", "Daftar paket", "6", "Poin"))
     print("   %-2s %s" % ("0", "Keluar"))
     print(Dm("  " + "─" * (W + 2)))
+
+
+codes_load()
 
 
 def main():
@@ -1183,6 +1405,32 @@ if __name__ == "__main__":
                 poin_menu()
             else:
                 print(Rd("  sesi mati — login dulu (sf.py)"))
+        elif a and a[0] in ("probe", "cek"):
+            code = a[1].upper() if len(a) > 1 else ""
+            prices = [int(x) for x in a[2:] if x.isdigit()]
+            if not code or not prices:
+                print(Rd("  pakai: sf.py probe KODE harga1 [harga2 ...]"))
+            elif ensure():
+                probe_many(code, prices)
+            else:
+                print(Rd("  sesi mati — login dulu (sf.py)"))
+        elif a and a[0] in ("scan", "brute"):
+            if len(a) < 3 or not a[1].isdigit():
+                print(Rd("  pakai: sf.py scan HARGA KODE1 [KODE2 ...]"))
+            elif ensure():
+                scan_codes(int(a[1]), a[2:])
+            else:
+                print(Rd("  sesi mati — login dulu (sf.py)"))
+        elif a and a[0] in ("sync", "kode", "codes"):
+            print()
+            print("  " + B("SINKRON KODE"))
+            n = codes_sync(force=True, quiet=False)
+            ids = {str(p.get("id") or "") for p in cloud_promos()}
+            print()
+            for oid, c in _CODE_BY_ID.items():
+                print("  %-16s %s" % (c, Dm(oid + ("" if oid in ids else "  (nggak ada di server)"))))
+            print(Dm("  %d kode lokal · %d id server" % (len(PROMO_CODES), len(ids))))
+            print()
         elif a and a[0] in ("help", "-h", "--help", "h"):
             print()
             print(B("  mysf cli") + Dm("  ·  powered by @enzlupi · 2027"))
@@ -1192,6 +1440,8 @@ if __name__ == "__main__":
             print("  sf.py kuota      cek kuota")
             print("  sf.py paket      daftar paket")
             print("  sf.py poin       smartpoin")
+            print("  sf.py probe KODE 20000 35000   tes beberapa harga")
+            print("  sf.py scan 20000 KODE1 KODE2   tes banyak kode sekaligus")
             print()
         else:
             main()
