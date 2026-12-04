@@ -814,16 +814,13 @@ def buy(code, price=None, confirm=True, detail=None):
         if pay != "qris":
             print("   1  Pulsa")
         else:
-            print("   " + Dm("1  Pulsa · khusus QRIS, nggak bisa"))
+            print("   1  Pulsa  " + Dm("· data bilang QRIS, tetap dicoba"))
         if pm:
             print("   2  Online  " + Dm("· QRIS / e-wallet / VA / kartu"))
         print("   0  Batal")
         a = input("  pilih › ").strip()
         if a in ("", "0", "n"):
             print(Dm("  batal"))
-            return False
-        if a == "1" and pay == "qris":
-            print(Rd("  paket ini cuma bisa lewat QRIS / online"))
             return False
         if a == "2" and pm:
             print()
