@@ -809,12 +809,8 @@ def buy(code, price=None, confirm=True, detail=None):
         print()
         print("  %-9s %s" % ("harga", "Rp" + format(price, ",")))
         pm = cloud_opts(oid, price)
-        pay = (rec.get("pay") or "pulsa").strip().lower()
         print("  " + Dm("─" * 44))
-        if pay != "qris":
-            print("   1  Pulsa")
-        else:
-            print("   1  Pulsa  " + Dm("· data bilang QRIS, tetap dicoba"))
+        print("   1  Pulsa")
         if pm:
             print("   2  Online  " + Dm("· QRIS / e-wallet / VA / kartu"))
         print("   0  Batal")
